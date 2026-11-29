@@ -14,131 +14,129 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::convert::{TryFrom, TryInto};
+use std::collections::BTreeMap;
+use std::convert::TryFrom;
 use std::mem::size_of;
 use std::path::Path;
 
 use goblin::Object;
-use zerocopy::Ref;
+use zerocopy::FromBytes;
 
 use crate::dof::DOF_MAGIC;
 use crate::dof_bindings::*;
 use crate::{Error, Ident, Probe, Provider, Section};
 
-// Extract one or more null-terminated strings from the given byte slice.
-fn extract_strings(buf: &[u8], count: Option<usize>) -> Vec<String> {
-    let chunks = buf.split(|&x| x == 0);
-    if let Some(count) = count {
-        chunks
-            .take(count)
-            .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
-            .collect()
-    } else {
-        chunks
-            .map(|chunk| String::from_utf8(chunk.to_vec()).unwrap())
-            .collect()
+fn string_at(bytes: &[u8], offset: usize) -> Result<&str, Error> {
+    std::ffi::CStr::from_bytes_until_nul(bytes.get(offset..).ok_or(Error::ParseError)?)
+        .map_err(|_| Error::ParseError)?
+        .to_str()
+        .map_err(|_| Error::ParseError)
+}
+
+fn section_bytes<'a>(buf: &'a [u8], header: &dof_sec) -> Result<&'a [u8], Error> {
+    let start = usize::try_from(header.dofs_offset).map_err(|_| Error::ParseError)?;
+    let size = usize::try_from(header.dofs_size).map_err(|_| Error::ParseError)?;
+    buf.get(start..)
+        .and_then(|tail| tail.get(..size))
+        .ok_or(Error::ParseError)
+}
+
+fn offsets(buf: &[u8], first: u32, count: u16) -> Result<Vec<u32>, Error> {
+    let (words, rest) = buf.as_chunks::<4>();
+    if !rest.is_empty() {
+        return Err(Error::ParseError);
     }
-}
-
-// Parse a section of probes. The buffer must already be guaranteed to come from a DOF_SECT_PROBES
-// section, and be the correct length.
-fn parse_probe_section(
-    buf: &[u8],
-    strtab: &[u8],
-    offsets: &[u32],
-    enabled_offsets: &[u32],
-    _argument_indices: &[u8],
-) -> Vec<Probe> {
-    let parse_probe = |buf| {
-        let probe = *Ref::<_, dof_probe>::from_bytes(buf).unwrap();
-        let offset_index = probe.dofpr_offidx as usize;
-        let offs = (offset_index..offset_index + probe.dofpr_noffs as usize)
-            .map(|index| offsets[index])
-            .collect();
-        let enabled_offset_index = probe.dofpr_enoffidx as usize;
-        let enabled_offs = (enabled_offset_index
-            ..enabled_offset_index + probe.dofpr_nenoffs as usize)
-            .map(|index| enabled_offsets[index])
-            .collect();
-        let arg_base = probe.dofpr_nargv as usize;
-        let arguments = extract_strings(&strtab[arg_base..], Some(probe.dofpr_nargc as _));
-        Probe {
-            name: extract_strings(&strtab[probe.dofpr_name as _..], Some(1))[0].clone(),
-            function: extract_strings(&strtab[probe.dofpr_func as _..], Some(1))[0].clone(),
-            address: probe.dofpr_addr,
-            offsets: offs,
-            enabled_offsets: enabled_offs,
-            arguments,
-        }
-    };
-    buf.chunks(size_of::<dof_probe>())
-        .map(parse_probe)
-        .collect()
-}
-
-// Extract the bytes of a section by index
-fn extract_section<'a>(sections: &[dof_sec], index: usize, buf: &'a [u8]) -> &'a [u8] {
-    let offset = sections[index].dofs_offset as usize;
-    let size = sections[index].dofs_size as usize;
-    &buf[offset..offset + size]
-}
-
-// Parse all provider sections
-fn parse_providers(sections: &[dof_sec], buf: &[u8]) -> Vec<Provider> {
-    let provider_sections = sections
+    Ok(words
+        .get(first as usize..)
+        .and_then(|tail| tail.get(..usize::from(count)))
+        .ok_or(Error::ParseError)?
         .iter()
-        .filter(|sec| sec.dofs_type == DOF_SECT_PROVIDER);
-    let mut providers = Vec::new();
-    for section_header in provider_sections {
-        let section_start = section_header.dofs_offset as usize;
-        let section_size = section_header.dofs_size as usize;
-        let provider =
-            *Ref::<_, dof_provider>::from_bytes(&buf[section_start..section_start + section_size])
-                .unwrap();
+        .copied()
+        .map(u32::from_ne_bytes)
+        .collect())
+}
 
-        let strtab = extract_section(sections, provider.dofpv_strtab as _, buf);
-        let name = extract_strings(&strtab[provider.dofpv_name as _..], Some(1))[0].clone();
-
-        // Extract the offset/index sections as vectors of a specific type
-        let offsets: Vec<_> = extract_section(sections, provider.dofpv_proffs as _, buf)
-            .chunks(size_of::<u32>())
-            .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-            .collect();
-        let enabled_offsets: Vec<_> = extract_section(sections, provider.dofpv_prenoffs as _, buf)
-            .chunks(size_of::<u32>())
-            .map(|chunk| u32::from_ne_bytes(chunk.try_into().unwrap()))
-            .collect();
-        let arguments = extract_section(sections, provider.dofpv_prargs as _, buf).to_vec();
-        let probes_list = parse_probe_section(
-            extract_section(sections, provider.dofpv_probes as _, buf),
-            strtab,
-            &offsets,
-            &enabled_offsets,
-            &arguments,
-        );
-
-        let probes = probes_list
-            .into_iter()
-            .map(|probe| (probe.name.clone(), probe))
-            .collect();
-
-        providers.push(Provider { name, probes });
+fn provider_rows(
+    buf: &[u8],
+    mut visit: impl FnMut(&str, &mut dyn Iterator<Item = Result<Probe, Error>>) -> Result<(), Error>,
+) -> Result<Ident, Error> {
+    let (header, sections) = deserialize_raw_headers(buf)?;
+    let ident = Ident::try_from(&header.dofh_ident[..])?;
+    let get =
+        |index: u32| section_bytes(buf, sections.get(index as usize).ok_or(Error::ParseError)?);
+    for section in sections.iter().filter(|s| s.dofs_type == DOF_SECT_PROVIDER) {
+        let provider = dof_provider::read_from_bytes(section_bytes(buf, section)?)
+            .map_err(|_| Error::ParseError)?;
+        let strings = get(provider.dofpv_strtab)?;
+        let name = string_at(strings, provider.dofpv_name as usize)?;
+        let fire = get(provider.dofpv_proffs)?;
+        let enabled = get(provider.dofpv_prenoffs)?;
+        let probes = get(provider.dofpv_probes)?;
+        let mut chunks = probes.chunks_exact(size_of::<dof_probe>());
+        if !chunks.remainder().is_empty() {
+            return Err(Error::ParseError);
+        }
+        visit(
+            name,
+            &mut chunks.by_ref().map(|chunk| {
+                let p = dof_probe::read_from_bytes(chunk).map_err(|_| Error::ParseError)?;
+                let mut arg = p.dofpr_nargv as usize;
+                let mut arguments = Vec::with_capacity(usize::from(p.dofpr_nargc));
+                for _ in 0..p.dofpr_nargc {
+                    let ty = string_at(strings, arg)?;
+                    arg += ty.len() + 1;
+                    arguments.push(ty.to_owned());
+                }
+                Ok(Probe {
+                    name: string_at(strings, p.dofpr_name as usize)?.to_owned(),
+                    function: string_at(strings, p.dofpr_func as usize)?.to_owned(),
+                    address: p.dofpr_addr,
+                    offsets: offsets(fire, p.dofpr_offidx, p.dofpr_noffs)?,
+                    enabled_offsets: offsets(enabled, p.dofpr_enoffidx, p.dofpr_nenoffs)?,
+                    arguments,
+                })
+            }),
+        )?;
     }
-    providers
+    Ok(ident)
+}
+
+/// Visit every physical probe instance in a DOF section, including same-name
+/// probes in different functions. A later malformed row can still return an
+/// error; publish the collected instances only after this call succeeds.
+pub fn deserialize_probe_instances(
+    buf: &[u8],
+    mut visit: impl FnMut(&str, Probe),
+) -> Result<(), Error> {
+    provider_rows(buf, |name, rows| {
+        for row in rows {
+            visit(name, row?);
+        }
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 fn deserialize_raw_headers(buf: &[u8]) -> Result<(dof_hdr, Vec<dof_sec>), Error> {
-    let file_header = *Ref::<_, dof_hdr>::from_bytes(&buf[..size_of::<dof_hdr>()])
-        .map_err(|_| Error::ParseError)?;
-    let n_sections: usize = file_header.dofh_secnum as _;
-    let mut section_headers = Vec::with_capacity(n_sections);
-    for i in 0..n_sections {
-        let start = file_header.dofh_secoff as usize + file_header.dofh_secsize as usize * i;
-        let end = start + file_header.dofh_secsize as usize;
-        section_headers
-            .push(*Ref::<_, dof_sec>::from_bytes(&buf[start..end]).map_err(|_| Error::ParseError)?);
+    let hdr = dof_hdr::read_from_prefix(buf)
+        .map_err(|_| Error::ParseError)?
+        .0;
+    if hdr.dofh_secsize as usize != size_of::<dof_sec>() {
+        return Err(Error::ParseError);
     }
-    Ok((file_header, section_headers))
+    let start = usize::try_from(hdr.dofh_secoff).map_err(|_| Error::ParseError)?;
+    let size = (hdr.dofh_secnum as usize)
+        .checked_mul(size_of::<dof_sec>())
+        .ok_or(Error::ParseError)?;
+    let table = buf
+        .get(start..)
+        .and_then(|tail| tail.get(..size))
+        .ok_or(Error::ParseError)?;
+    let sections = table
+        .chunks_exact(size_of::<dof_sec>())
+        .map(|chunk| dof_sec::read_from_bytes(chunk).map_err(|_| Error::ParseError))
+        .collect::<Result<_, _>>()?;
+    Ok((hdr, sections))
 }
 
 /// Simple container for raw DOF data, including header and sections.
@@ -156,12 +154,8 @@ pub fn deserialize_raw_sections(buf: &[u8]) -> Result<RawSections, Error> {
     let (file_headers, section_headers) = deserialize_raw_headers(buf)?;
     let sections = section_headers
         .into_iter()
-        .map(|header| {
-            let start = header.dofs_offset as usize;
-            let end = start + header.dofs_size as usize;
-            (header, buf[start..end].to_vec())
-        })
-        .collect();
+        .map(|header| Ok((header, section_bytes(buf, &header)?.to_vec())))
+        .collect::<Result<_, Error>>()?;
     Ok(RawSections {
         header: file_headers,
         sections,
@@ -170,13 +164,20 @@ pub fn deserialize_raw_sections(buf: &[u8]) -> Result<RawSections, Error> {
 
 /// Deserialize a `Section` from a slice of DOF bytes
 pub fn deserialize_section(buf: &[u8]) -> Result<Section, Error> {
-    let (file_header, section_headers) = deserialize_raw_headers(buf)?;
-    let ident = Ident::try_from(&file_header.dofh_ident[..])?;
-    let providers_list = parse_providers(&section_headers, buf);
-    let providers = providers_list
-        .into_iter()
-        .map(|provider| (provider.name.clone(), provider))
-        .collect();
+    let mut providers = BTreeMap::new();
+    let ident = provider_rows(buf, |name, rows| {
+        let probes = rows
+            .map(|row| row.map(|p| (p.name.clone(), p)))
+            .collect::<Result<_, _>>()?;
+        providers.insert(
+            name.to_owned(),
+            Provider {
+                name: name.to_owned(),
+                probes,
+            },
+        );
+        Ok(())
+    })?;
     Ok(Section { ident, providers })
 }
 
